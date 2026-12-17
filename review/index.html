@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>media_cleanup reviewer</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1d2330; --muted: #667085; --line: #e4e7ec;
+    --accent: #3a5bd9; --accent-ink: #ffffff; --hover: #f2f4f7; --sel: #eef2ff;
+    --err: #c0362c; --err-bg: #fdecea; --warn: #b25e09; --warn-bg: #fef3e2;
+    --info: #4b5a77; --info-bg: #eef1f6; --ok: #1f7a4d; --ok-bg: #e7f6ee;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1a1e26; --ink: #e6e8ec; --muted: #98a2b3; --line: #2a303b;
+      --accent: #7b93ff; --accent-ink: #0d1020; --hover: #222834; --sel: #232b45;
+      --err: #ff8a80; --err-bg: #3a1f1d; --warn: #ffb860; --warn-bg: #3a2a15;
+      --info: #aab6cc; --info-bg: #232a36; --ok: #6fd3a0; --ok-bg: #16301f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--ink); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .5; }
+  input, select { font: inherit; color: inherit; }
+
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 20px;
+           background: var(--panel); border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+  .brand { font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+  .brand span { color: var(--muted); font-weight: 450; }
+  .stats { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; }
+  .stat { display: flex; align-items: baseline; gap: 6px; padding: 4px 10px; border-radius: 999px;
+          background: var(--hover); white-space: nowrap; }
+  .stat b { font-variant-numeric: tabular-nums; }
+  .stat small { color: var(--muted); }
+  .stat.err b { color: var(--err); } .stat.warn b { color: var(--warn); }
+  .stat.ok b { color: var(--ok); }
+
+  .btn { border: 1px solid var(--line); background: var(--panel); padding: 6px 12px;
+         border-radius: var(--radius); white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--hover); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+  .btn.danger { color: var(--err); }
+  .btn.small { padding: 2px 8px; font-size: 12.5px; }
+  select.btn { padding-right: 6px; }
+
+  .layout { display: grid; grid-template-columns: 270px 1fr; min-height: calc(100% - 54px); }
+  aside { border-right: 1px solid var(--line); padding: 16px; background: var(--panel);
+          position: sticky; top: 54px; align-self: start; height: calc(100vh - 54px); overflow: auto; }
+  aside h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+             margin: 18px 0 8px; font-weight: 600; }
+  aside h3:first-child { margin-top: 0; }
+  .search { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--radius);
+            background: var(--bg); }
+  .seg { display: flex; gap: 4px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line); background: var(--panel); border-radius: 999px;
+          padding: 3px 10px; font-size: 12.5px; display: inline-flex; gap: 6px; align-items: center; }
+  .chip[aria-pressed="true"] { background: var(--sel); border-color: var(--accent); }
+  .chip .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .check { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; user-select: none; }
+  .facet { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; border: 0;
+           background: none; padding: 4px 6px; border-radius: 6px; font-size: 13px; }
+  .facet:hover { background: var(--hover); }
+  .facet[aria-pressed="true"] { background: var(--sel); }
+  .facet .label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .facet .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .clear { font-size: 12.5px; color: var(--accent); background: none; border: 0; padding: 0; }
+
+  main { padding: 16px 20px 120px; min-width: 0; }
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+  .tab { border: 0; background: none; padding: 8px 14px; border-bottom: 2px solid transparent; color: var(--muted); }
+  .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+  .banner { padding: 10px 14px; border-radius: var(--radius); margin-bottom: 12px; display: flex;
+            gap: 10px; align-items: center; }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); }
+  .banner.info { background: var(--info-bg); color: var(--info); }
+  .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; color: var(--muted); flex-wrap: wrap; }
+  .toolbar .grow { flex: 1; }
+
+  .group { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+           margin-bottom: 12px; overflow: hidden; }
+  .ghead { display: flex; align-items: center; gap: 10px; padding: 10px 14px; cursor: pointer;
+           border-bottom: 1px solid var(--line); }
+  .group.collapsed .ghead { border-bottom: 0; }
+  .group.collapsed .rows { display: none; }
+  .ghead .title { font-weight: 600; font-family: var(--mono); font-size: 13px; }
+  .ghead .meaning { color: var(--muted); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ghead .count { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .caret { width: 14px; color: var(--muted); transition: transform .15s; }
+  .group.collapsed .caret { transform: rotate(-90deg); }
+
+  .sev { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em;
+         padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+  .sev.error { color: var(--err); background: var(--err-bg); }
+  .sev.warning { color: var(--warn); background: var(--warn-bg); }
+  .sev.info { color: var(--info); background: var(--info-bg); }
+
+  .row { display: grid; grid-template-columns: 28px minmax(0, 1fr) minmax(160px, 34%) 92px;
+         gap: 10px; align-items: start; padding: 8px 14px; border-top: 1px solid var(--line); }
+  .row:first-child { border-top: 0; }
+  .row:hover { background: var(--hover); }
+  .row.selected { background: var(--sel); }
+  .row.ignored { opacity: .55; }
+  .row input { margin-top: 3px; }
+  .path { font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+  .path .dir { color: var(--muted); }
+  .meta { display: flex; gap: 6px; align-items: center; margin-top: 3px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+  .lib { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-size: 11.5px; }
+  .new { color: var(--accent); font-weight: 650; font-size: 11px; letter-spacing: .04em; }
+  .note { font-style: italic; }
+  .fix { font-size: 12.5px; }
+  .fix .cat { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+              background: var(--ok-bg); color: var(--ok); margin-bottom: 2px; }
+  .fix .what { font-family: var(--mono); word-break: break-all; display: block; }
+  .fix.none { color: var(--muted); }
+  .acts { text-align: right; }
+  .more { padding: 10px 14px; border-top: 1px solid var(--line); text-align: center; }
+
+  .empty { text-align: center; color: var(--muted); padding: 60px 20px; }
+  .empty b { display: block; color: var(--ink); font-size: 16px; margin-bottom: 4px; }
+
+  table.hist { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line);
+               border-radius: var(--radius); overflow: hidden; margin-bottom: 24px; }
+  .hist th, .hist td { padding: 8px 12px; border-top: 1px solid var(--line); text-align: left; font-variant-numeric: tabular-nums; }
+  .hist th { font-size: 12px; color: var(--muted); font-weight: 600; border-top: 0; background: var(--hover); }
+  .hist tr.current td { background: var(--sel); }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+
+  .actionbar { position: fixed; left: 290px; right: 20px; bottom: 16px; z-index: 6; display: none;
+               align-items: center; gap: 12px; padding: 10px 14px; background: var(--ink); color: var(--panel);
+               border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.25); }
+  .actionbar.show { display: flex; }
+  .actionbar .sum { flex: 1; }
+  .actionbar .sum small { opacity: .7; margin-left: 8px; }
+  .actionbar .btn { background: transparent; color: var(--panel); border-color: rgba(255,255,255,.3); }
+  .actionbar .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
+  .drawer { position: fixed; inset: 0; background: rgba(10,12,18,.45); display: none; z-index: 10; }
+  .drawer.show { display: flex; justify-content: flex-end; }
+  .sheet { width: min(760px, 100%); height: 100%; background: var(--panel); display: flex; flex-direction: column;
+           box-shadow: -10px 0 40px rgba(0,0,0,.2); }
+  .sheet header { position: static; }
+  .sheet .body { flex: 1; overflow: auto; padding: 16px 20px; }
+  .sheet .foot { padding: 12px 20px; border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center; }
+  .sheet .foot .grow { flex: 1; color: var(--muted); }
+  pre.out { font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all;
+            margin: 0; padding: 12px 14px; background: var(--bg); border-radius: var(--radius); border: 1px solid var(--line); }
+  pre.out .h { font-weight: 700; color: var(--ink); }
+  pre.out .skip { color: var(--warn); } pre.out .error { color: var(--err); font-weight: 600; }
+  pre.out .arrow { color: var(--ok); }
+  .toast { position: fixed; top: 64px; right: 20px; z-index: 20; padding: 10px 14px; border-radius: var(--radius);
+           background: var(--ink); color: var(--panel); box-shadow: 0 6px 20px rgba(0,0,0,.2); display: none; max-width: 420px; }
+  .toast.show { display: block; }
+  .toast.bad { background: var(--err); color: #fff; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent;
+          border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+    .row { grid-template-columns: 28px 1fr; }
+    .row .fix, .row .acts { grid-column: 2; text-align: left; }
+    .actionbar { left: 10px; right: 10px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">media_cleanup <span>reviewer</span></div>
+  <select id="runSel" class="btn" title="Audit to review"></select>
+  <div class="stats" id="stats"></div>
+  <button class="btn" id="auditBtn">Run audit now</button>
+</header>
+
+<div class="layout">
+  <aside>
+    <h3>Search</h3>
+    <input class="search" id="q" placeholder="Path, detail or issue code" autocomplete="off">
+    <h3>Severity</h3>
+    <div class="seg" id="sevF"></div>
+    <h3>Show</h3>
+    <label class="check"><input type="checkbox" id="fNew"> Only new since last audit</label>
+    <label class="check"><input type="checkbox" id="fFix"> Only ones with a fix</label>
+    <label class="check"><input type="checkbox" id="fIgn"> <span>Include ignored (<span id="ignN">0</span>)</span></label>
+    <h3>Library</h3>
+    <div id="libF"></div>
+    <h3 style="display:flex;justify-content:space-between">Issue type <button class="clear" id="clearCodes" hidden>clear</button></h3>
+    <div id="codeF"></div>
+  </aside>
+
+  <main>
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" aria-selected="true" data-tab="issues">Issues</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="history">History</button>
+    </div>
+    <div id="banners"></div>
+    <section id="issuesTab">
+      <div class="toolbar">
+        <span id="showing"></span><span class="grow"></span>
+        <button class="btn small" id="selFixable">Select all fixable shown</button>
+        <button class="btn small" id="expandAll">Expand all</button>
+        <button class="btn small" id="collapseAll">Collapse all</button>
+      </div>
+      <div id="groups"></div>
+    </section>
+    <section id="historyTab" hidden></section>
+  </main>
+</div>
+
+<div class="actionbar" id="bar">
+  <div class="sum" id="barSum"></div>
+  <button class="btn" id="barClear">Clear</button>
+  <button class="btn" id="barIgnore">Ignore</button>
+  <button class="btn primary" id="barPreview">Preview fixes</button>
+</div>
+
+<div class="drawer" id="drawer" role="dialog" aria-modal="true">
+  <div class="sheet">
+    <header><div class="brand" id="dTitle">Preview</div><span style="flex:1"></span>
+      <button class="btn" id="dClose">Close</button></header>
+    <div class="body" id="dBody"></div>
+    <div class="foot" id="dFoot"></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const h = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const SEV = ["error", "warning", "info"];
+const ROWS_PER_GROUP = 100;
+
+const S = {
+  state: null, data: null, runId: null,
+  sel: new Set(), collapsed: new Set(), expandedMore: new Set(),
+  f: { q: "", sev: new Set(SEV), lib: null, codes: new Set(), onlyNew: false, onlyFix: false, ignored: false },
+  tab: "issues",
+};
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST", body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json", "X-Requested-With": "media-cleanup" },
+  };
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function toast(msg, bad) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = "toast show" + (bad ? " bad" : "");
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.className = "toast"), bad ? 7000 : 3500);
+}
+
+function fmtTime(ts) {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function ago(ts) {
+  const s = Date.now() / 1000 - ts;
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+  if (s < 86400 * 2) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+const isLatest = () => S.state && S.state.runs.length && S.data?.run?.id === S.state.runs[0].id;
+
+// ---- loading -------------------------------------------------------------
+
+async function load(keepRun) {
+  S.state = await api("/api/state");
+  if (!keepRun) S.runId = null;
+  S.data = await api("/api/issues" + (S.runId ? `?run=${S.runId}` : ""));
+  const ids = new Set(S.data.issues.map((i) => i.id));
+  for (const id of [...S.sel]) if (!ids.has(id)) S.sel.delete(id);
+  renderAll();
+  const job = S.state.jobs.find((j) => j.kind === "audit");
+  if (job) watchJob(job.id);
+}
+
+// ---- filtering ------------------------------------------------------------
+
+function base() {   // issues before the facet being counted
+  return S.data.issues.filter((i) => S.f.ignored || !i.ignored);
+}
+function matches(i, skip) {
+  const f = S.f;
+  if (!f.ignored && i.ignored) return false;
+  if (skip !== "sev" && !f.sev.has(i.severity)) return false;
+  if (skip !== "lib" && f.lib && i.library !== f.lib) return false;
+  if (skip !== "code" && f.codes.size && !f.codes.has(i.code)) return false;
+  if (f.onlyNew && !i.new) return false;
+  if (f.onlyFix && !i.fix) return false;
+  if (f.q) {
+    const q = f.q.toLowerCase();
+    if (!(i.rel.toLowerCase().includes(q) || i.detail.toLowerCase().includes(q) || i.code.includes(q))) return false;
+  }
+  return true;
+}
+const shown = () => S.data.issues.filter((i) => matches(i));
+
+// ---- rendering ------------------------------------------------------------
+
+function renderAll() { renderHeader(); renderFilters(); renderBanners(); renderMain(); renderBar(); }
+
+function renderHeader() {
+  const runs = S.state.runs;
+  $("#runSel").innerHTML = runs.length
+    ? runs.map((r, n) => `<option value="${r.id}" ${S.data.run && r.id === S.data.run.id ? "selected" : ""}>
+        Audit #${r.id} · ${h(fmtTime(r.started))}${n === 0 ? " (latest)" : ""}</option>`).join("")
+    : `<option>No audits yet</option>`;
+  const live = S.data.issues.filter((i) => !i.ignored);
+  const c = (sev) => live.filter((i) => i.severity === sev).length;
+  const stats = [
+    ["err", c("error"), c("error") === 1 ? "error" : "errors"],
+    ["warn", c("warning"), c("warning") === 1 ? "warning" : "warnings"], ["", c("info"), "info"],
+    ["", live.filter((i) => i.new).length, "new"],
+    ["ok", S.data.resolved_count || 0, "resolved"],
+    ["", live.filter((i) => i.fix).length, "fixable"],
+  ];
+  $("#stats").innerHTML = S.data.run ? stats.map(([cls, n, label]) =>
+    `<span class="stat ${cls}"><b>${n.toLocaleString()}</b><small>${label}</small></span>`).join("") : "";
+  $("#ignN").textContent = S.state.ignored;
+}
+
+function renderFilters() {
+  const types = S.state.issue_types;
+  $("#sevF").innerHTML = SEV.map((s) => {
+    const n = S.data.issues.filter((i) => matches(i, "sev") && i.severity === s).length;
+    return `<button class="chip" data-sev="${s}" aria-pressed="${S.f.sev.has(s)}">
+      <span class="sev ${s}">${s}</span><span class="n">${n}</span></button>`;
+  }).join("");
+
+  const libs = {};
+  for (const i of S.data.issues) if (matches(i, "lib")) libs[i.library] = (libs[i.library] || 0) + 1;
+  const libNames = (S.data.libraries || []).map((l) => l.name);
+  for (const k of Object.keys(libs)) if (!libNames.includes(k)) libNames.push(k);
+  $("#libF").innerHTML = [`<button class="facet" data-lib="" aria-pressed="${!S.f.lib}">
+      <span class="label">All libraries</span></button>`]
+    .concat(libNames.map((n) => `<button class="facet" data-lib="${h(n)}" aria-pressed="${S.f.lib === n}">
+      <span class="label">${h(n)}</span><span class="n">${libs[n] || 0}</span></button>`)).join("");
+
+  const codes = {};
+  for (const i of S.data.issues) if (matches(i, "code")) codes[i.code] = (codes[i.code] || 0) + 1;
+  const order = Object.keys(types).filter((c) => codes[c] || S.f.codes.has(c))
+    .sort((a, b) => SEV.indexOf(types[a].severity) - SEV.indexOf(types[b].severity) || a.localeCompare(b));
+  $("#codeF").innerHTML = order.length ? order.map((c) => `<button class="facet" data-code="${c}"
+      aria-pressed="${S.f.codes.has(c)}" title="${h(types[c].meaning)}">
+      <span class="sev ${types[c].severity}" style="padding:0 4px">${types[c].severity[0]}</span>
+      <span class="label">${c}</span><span class="n">${codes[c] || 0}</span></button>`).join("")
+    : `<div style="color:var(--muted);font-size:13px">None</div>`;
+  $("#clearCodes").hidden = !S.f.codes.size;
+}
+
+function renderBanners() {
+  const b = [];
+  const run = S.data.run;
+  if (run && !isLatest()) {
+    b.push(`<div class="banner info">You're looking at an older audit (#${run.id}). Fixes can only be applied from the latest one.
+      <button class="btn small" data-act="latest">Show latest</button></div>`);
+  } else if (run && (S.state.now - run.finished) / 3600 > S.state.max_audit_age_hours) {
+    b.push(`<div class="banner warn">This audit ran ${h(ago(run.finished))}. Run a new audit before applying fixes, so they work from what's on disk now.</div>`);
+  }
+  for (const note of (run?.notes || "").split("\n").filter(Boolean)) {
+    b.push(`<div class="banner warn">${h(note)}</div>`);
+  }
+  $("#banners").innerHTML = b.join("");
+}
+
+function fixText(i) {
+  const f = i.fix;
+  if (!f) return `<div class="fix none">By hand</div>`;
+  let what = "";
+  if (f.op === "move") {
+    const [src, dst] = f.moves[0];
+    const sdir = src.split("/").slice(0, -1).join("/"), ddir = dst.split("/").slice(0, -1).join("/");
+    what = "→ " + (sdir === ddir ? dst.split("/").pop() : dst);
+    if (f.moves.length > 1) what += `  (+${f.moves.length - 1} file${f.moves.length > 2 ? "s" : ""} with it)`;
+  } else if (f.op === "trash") what = "Move to .cleanup-trash";
+  else if (f.op === "rmdir") what = "Remove the folder";
+  else if (f.op === "arr_rename") what = `${f.app === "sonarr" ? "Sonarr" : "Radarr"} renames it`;
+  else if (f.op === "scan") what = "Plex scans the folder";
+  else if (f.op === "empty_trash") what = "Plex rescans and empties its trash";
+  else if (f.op === "refresh") what = "Plex re-matches the item";
+  return `<div class="fix"><span class="cat">${h(f.category)}</span><span class="what">${h(what)}</span></div>`;
+}
+
+function pathHtml(rel) {
+  const k = rel.lastIndexOf("/");
+  return k < 0 ? `<b>${h(rel)}</b>` : `<span class="dir">${h(rel.slice(0, k + 1))}</span><b>${h(rel.slice(k + 1))}</b>`;
+}
+
+function rowHtml(i) {
+  const detail = i.detail && !(i.fix && i.detail.startsWith("->")) ? h(i.detail) : "";
+  return `<div class="row ${S.sel.has(i.id) ? "selected" : ""} ${i.ignored ? "ignored" : ""}" data-id="${i.id}">
+    <input type="checkbox" aria-label="Select" ${S.sel.has(i.id) ? "checked" : ""}>
+    <div><div class="path">${pathHtml(i.rel)}</div>
+      <div class="meta"><span class="lib">${h(i.library)}</span>${i.new ? `<span class="new">NEW</span>` : ""}
+        ${detail ? `<span>${detail}</span>` : ""}${i.note ? `<span class="note">“${h(i.note)}”</span>` : ""}</div></div>
+    ${fixText(i)}
+    <div class="acts">${i.ignored
+      ? `<button class="btn small" data-act="unignore">Unignore</button>`
+      : `<button class="btn small" data-act="ignore">Ignore</button>`}</div>
+  </div>`;
+}
+
+function renderMain() {
+  $("#issuesTab").hidden = S.tab !== "issues";
+  $("#historyTab").hidden = S.tab !== "history";
+  document.querySelectorAll(".tab").forEach((t) => t.setAttribute("aria-selected", t.dataset.tab === S.tab));
+  if (S.tab === "history") return renderHistory();
+
+  if (!S.data.run) {
+    $("#groups").innerHTML = `<div class="empty"><b>No audit yet</b>Run the first one with the button at the top right.</div>`;
+    $("#showing").textContent = "";
+    return;
+  }
+  const list = shown();
+  const total = S.data.issues.filter((i) => S.f.ignored || !i.ignored).length;
+  $("#showing").textContent = list.length === total ? `${total.toLocaleString()} issues`
+    : `Showing ${list.length.toLocaleString()} of ${total.toLocaleString()} issues`;
+  if (!list.length) {
+    $("#groups").innerHTML = total
+      ? `<div class="empty"><b>Nothing matches these filters</b>Try clearing the search or issue types.</div>`
+      : `<div class="empty"><b>No issues</b>The library is clean. Nice.</div>`;
+    return;
+  }
+  const types = S.state.issue_types;
+  const by = {};
+  for (const i of list) (by[i.code] = by[i.code] || []).push(i);
+  const codes = Object.keys(by).sort((a, b) =>
+    SEV.indexOf(types[a]?.severity) - SEV.indexOf(types[b]?.severity) || a.localeCompare(b));
+  $("#groups").innerHTML = codes.map((code) => {
+    const items = by[code], t = types[code] || { severity: "info", meaning: "" };
+    const limit = S.expandedMore.has(code) ? items.length : ROWS_PER_GROUP;
+    const fixable = items.filter((i) => i.fix).length;
+    const nsel = items.filter((i) => S.sel.has(i.id)).length;
+    return `<section class="group ${S.collapsed.has(code) ? "collapsed" : ""}" data-code="${code}">
+      <div class="ghead" data-act="toggle">
+        <span class="caret">▾</span><span class="sev ${t.severity}">${t.severity}</span>
+        <span class="title">${code}</span><span class="meaning">${h(t.meaning)}</span>
+        <span class="count">${nsel ? `${nsel} selected · ` : ""}${items.length}${fixable ? ` · ${fixable} fixable` : ""}</span>
+        <button class="btn small" data-act="selgroup">${nsel === items.length ? "Unselect" : "Select"} all</button>
+      </div>
+      <div class="rows">${items.slice(0, limit).map(rowHtml).join("")}
+        ${items.length > limit ? `<div class="more"><button class="btn small" data-act="more">
+          Show all ${items.length.toLocaleString()}</button></div>` : ""}</div>
+    </section>`;
+  }).join("");
+}
+
+function renderHistory() {
+  const st = S.state;
+  const audits = st.runs.map((r) => `<tr class="${S.data.run && r.id === S.data.run.id ? "current" : ""}">
+      <td>#${r.id}</td><td>${h(fmtTime(r.started))}</td><td>${(r.files || 0).toLocaleString()}</td>
+      <td>${r.issues}</td><td>${h(r.plex || "not connected")}</td>
+      <td><button class="btn small" data-act="view" data-run="${r.id}">View</button></td></tr>`).join("");
+  const fixes = st.fix_runs.map((r) => {
+    const left = r.changes - r.undone;
+    return `<tr><td>#${r.id}</td><td>${h(fmtTime(r.started))}</td><td>#${r.audit_run}</td>
+      <td>${h(r.categories)}</td><td>${r.changes}</td><td>${r.undone}</td><td>${r.errors}</td>
+      <td>${left > 0 ? `<button class="btn small danger" data-act="undo" data-run="${r.id}">Undo</button>` : ""}</td></tr>`;
+  }).join("");
+  $("#historyTab").innerHTML = `
+    <h2>Fixes applied</h2>
+    ${st.fix_runs.length ? `<table class="hist"><tr><th>Run</th><th>When</th><th>From audit</th><th>Categories</th>
+      <th>Changes</th><th>Undone</th><th>Errors</th><th></th></tr>${fixes}</table>`
+      : `<p style="color:var(--muted)">No fixes applied yet.</p>`}
+    <h2>Audits</h2>
+    ${st.runs.length ? `<table class="hist"><tr><th>Audit</th><th>When</th><th>Files</th><th>Issues</th>
+      <th>Plex</th><th></th></tr>${audits}</table>` : `<p style="color:var(--muted)">No audits yet.</p>`}`;
+}
+
+function renderBar() {
+  const sel = S.data.issues.filter((i) => S.sel.has(i.id));
+  const fixable = sel.filter((i) => i.fix && !i.ignored);
+  const cats = {};
+  for (const i of fixable) cats[i.fix.category] = (cats[i.fix.category] || 0) + 1;
+  $("#bar").classList.toggle("show", sel.length > 0);
+  $("#barSum").innerHTML = `<b>${sel.length}</b> selected` +
+    (fixable.length ? `<small>${fixable.length} with a fix: ${Object.entries(cats).map(([c, n]) => `${h(c)} ${n}`).join(", ")}</small>`
+      : `<small>none of them has a fix</small>`);
+  $("#barPreview").disabled = !fixable.length || !isLatest();
+  $("#barPreview").title = isLatest() ? "" : "Switch to the latest audit to fix";
+  const allIgnored = sel.length && sel.every((i) => i.ignored);
+  $("#barIgnore").textContent = allIgnored ? "Unignore" : "Ignore";
+}
+
+// ---- drawer ---------------------------------------------------------------
+
+function colorize(text) {
+  return text.split("\n").map((ln) => {
+    const e = h(ln);
+    if (/^== /.test(ln)) return `<span class="h">${e}</span>`;
+    if (/ERROR/.test(ln)) return `<span class="error">${e}</span>`;
+    if (/^\s+skip /.test(ln)) return `<span class="skip">${e}</span>`;
+    if (/^\s+->/.test(ln)) return `<span class="arrow">${e}</span>`;
+    return e;
+  }).join("\n");
+}
+
+function openDrawer(title, body, foot) {
+  $("#dTitle").textContent = title; $("#dBody").innerHTML = body; $("#dFoot").innerHTML = foot;
+  $("#drawer").classList.add("show");
+}
+const closeDrawer = () => $("#drawer").classList.remove("show");
+
+async function preview() {
+  const ids = S.data.issues.filter((i) => S.sel.has(i.id) && i.fix && !i.ignored).map((i) => i.id);
+  openDrawer("Preview", `<p><span class="spin"></span> Working out what would change…</p>`, "");
+  try {
+    const r = await api("/api/preview", { ids });
+    const warn = r.warnings.map((w) => `<div class="banner warn">${h(w)}</div>`).join("");
+    openDrawer(`Preview: ${r.done} change${r.done === 1 ? "" : "s"}`,
+      `${warn}<p style="margin-top:0;color:var(--muted)">Nothing has been changed yet. Files that are removed go to
+       <code>.cleanup-trash</code> in their library, and you can undo the whole run from History.</p>
+       <pre class="out">${colorize(r.output)}</pre>`,
+      `<span class="grow">${r.skipped ? `${r.skipped} would be skipped (changed since the audit).` : ""}</span>
+       <button class="btn" data-act="close">Cancel</button>
+       <button class="btn primary" data-act="apply" ${r.done ? "" : "disabled"}>Apply ${r.done} change${r.done === 1 ? "" : "s"}</button>`);
+    S.pendingIds = ids;
+  } catch (e) {
+    openDrawer("Preview failed", `<div class="banner warn">${h(e.message)}</div>`, `<button class="btn" data-act="close">Close</button>`);
+  }
+}
+
+async function apply() {
+  const ids = S.pendingIds || [];
+  $("#dFoot").innerHTML = `<span class="grow"><span class="spin"></span> Applying…</span>`;
+  try {
+    const r = await api("/api/apply", { ids });
+    openDrawer(r.errors ? `Done with ${r.errors} error${r.errors === 1 ? "" : "s"}` : `Done: ${r.done} change${r.done === 1 ? "" : "s"}`,
+      `<pre class="out">${colorize(r.output)}</pre>`,
+      `<span class="grow">Recorded as fix run #${h(r.fix_run)}. Run a new audit to see what's left.</span>
+       ${r.fix_run ? `<button class="btn danger" data-act="undo" data-run="${r.fix_run}">Undo this</button>` : ""}
+       <button class="btn primary" data-act="close">Close</button>`);
+    S.sel.clear();
+    await load(true);
+  } catch (e) {
+    openDrawer("Couldn't apply", `<div class="banner warn">${h(e.message)}</div>`, `<button class="btn" data-act="close">Close</button>`);
+  }
+}
+
+async function undo(run) {
+  if (!confirm(`Put back the changes from fix run #${run}?`)) return;
+  try {
+    const r = await api("/api/undo", { fix_run: run });
+    openDrawer(r.ok ? "Undone" : "Undone with errors", `<pre class="out">${colorize(r.output)}</pre>`,
+      `<span class="grow">Run a new audit to refresh the list.</span><button class="btn primary" data-act="close">Close</button>`);
+    await load(true);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function decide(items, status) {
+  if (!items.length) return;
+  let note = "";
+  if (status === "ignored" && items.length <= 5) {
+    note = prompt(`Ignore ${items.length} issue${items.length === 1 ? "" : "s"}. Optional note (why):`, "");
+    if (note === null) return;
+  }
+  try {
+    await api("/api/decision", { keys: items.map((i) => i.key), status, note });
+    for (const i of items) { i.ignored = status === "ignored"; i.note = status ? note : ""; S.sel.delete(i.id); }
+    S.state.ignored += status ? items.length : -items.length;
+    renderAll();
+    toast(status ? `Ignored ${items.length}. They stay hidden in later audits too.` : `Unignored ${items.length}.`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function runAudit() {
+  try {
+    const job = await api("/api/audit", {});
+    watchJob(job.id);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function watchJob(id) {
+  const btn = $("#auditBtn");
+  btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Auditing…`;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 2000));
+    let job;
+    try { job = await api(`/api/jobs/${id}`); } catch { break; }
+    if (job.status !== "running") {
+      if (job.status === "failed") toast("Audit failed: " + job.output.slice(-300), true);
+      else toast("Audit finished.");
+      break;
+    }
+  }
+  btn.disabled = false; btn.textContent = "Run audit now";
+  await load(false);
+}
+
+// ---- events ----------------------------------------------------------------
+
+$("#q").addEventListener("input", (e) => { S.f.q = e.target.value.trim(); renderFilters(); renderMain(); });
+$("#fNew").addEventListener("change", (e) => { S.f.onlyNew = e.target.checked; renderFilters(); renderMain(); });
+$("#fFix").addEventListener("change", (e) => { S.f.onlyFix = e.target.checked; renderFilters(); renderMain(); });
+$("#fIgn").addEventListener("change", (e) => { S.f.ignored = e.target.checked; renderAll(); });
+$("#runSel").addEventListener("change", async (e) => { S.runId = +e.target.value; S.sel.clear(); await load(true); });
+$("#auditBtn").addEventListener("click", runAudit);
+$("#clearCodes").addEventListener("click", () => { S.f.codes.clear(); renderFilters(); renderMain(); });
+$("#sevF").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sev]"); if (!b) return;
+  const s = b.dataset.sev; S.f.sev.has(s) ? S.f.sev.delete(s) : S.f.sev.add(s);
+  if (!S.f.sev.size) S.f.sev = new Set(SEV);
+  renderFilters(); renderMain();
+});
+$("#libF").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-lib]"); if (!b) return;
+  S.f.lib = b.dataset.lib || null; renderFilters(); renderMain();
+});
+$("#codeF").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-code]"); if (!b) return;
+  const c = b.dataset.code; S.f.codes.has(c) ? S.f.codes.delete(c) : S.f.codes.add(c);
+  renderFilters(); renderMain();
+});
+document.querySelector(".tabs").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-tab]"); if (!t) return;
+  S.tab = t.dataset.tab; renderMain();
+});
+$("#selFixable").addEventListener("click", () => {
+  for (const i of shown()) if (i.fix) S.sel.add(i.id);
+  renderMain(); renderBar();
+});
+$("#expandAll").addEventListener("click", () => { S.collapsed.clear(); renderMain(); });
+$("#collapseAll").addEventListener("click", () => { for (const i of shown()) S.collapsed.add(i.code); renderMain(); });
+
+$("#groups").addEventListener("click", (e) => {
+  const group = e.target.closest(".group"); if (!group) return;
+  const code = group.dataset.code;
+  const act = e.target.closest("[data-act]")?.dataset.act;
+  const row = e.target.closest(".row");
+  if (act === "selgroup") {
+    e.stopPropagation();
+    const items = shown().filter((i) => i.code === code);
+    const all = items.every((i) => S.sel.has(i.id));
+    for (const i of items) all ? S.sel.delete(i.id) : S.sel.add(i.id);
+    renderMain(); renderBar(); return;
+  }
+  if (act === "more") { S.expandedMore.add(code); renderMain(); return; }
+  if (act === "toggle" && !row) {
+    S.collapsed.has(code) ? S.collapsed.delete(code) : S.collapsed.add(code);
+    group.classList.toggle("collapsed"); return;
+  }
+  if (!row) return;
+  const issue = S.data.issues.find((i) => i.id === +row.dataset.id);
+  if (act === "ignore") return decide([issue], "ignored");
+  if (act === "unignore") return decide([issue], "");
+  if (e.target.closest("a, button")) return;
+  const want = e.target.matches("input[type=checkbox]") ? e.target.checked : !S.sel.has(issue.id);
+  want ? S.sel.add(issue.id) : S.sel.delete(issue.id);
+  row.classList.toggle("selected", S.sel.has(issue.id));
+  row.querySelector("input").checked = S.sel.has(issue.id);
+  renderBar();
+  const nsel = shown().filter((i) => i.code === code && S.sel.has(i.id)).length;
+  const items = shown().filter((i) => i.code === code);
+  group.querySelector('[data-act="selgroup"]').textContent = nsel === items.length ? "Unselect all" : "Select all";
+});
+
+document.body.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]"); if (!b || b.closest("#groups")) return;
+  const act = b.dataset.act;
+  if (act === "close") closeDrawer();
+  else if (act === "apply") apply();
+  else if (act === "undo") undo(+b.dataset.run);
+  else if (act === "latest") { S.runId = null; S.sel.clear(); load(false); }
+  else if (act === "view") { S.runId = +b.dataset.run; S.sel.clear(); S.tab = "issues"; load(true); }
+});
+$("#dClose").addEventListener("click", closeDrawer);
+$("#drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") closeDrawer(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDrawer();
+  if (e.key === "/" && document.activeElement !== $("#q")) { e.preventDefault(); $("#q").focus(); }
+});
+$("#barClear").addEventListener("click", () => { S.sel.clear(); renderMain(); renderBar(); });
+$("#barPreview").addEventListener("click", preview);
+$("#barIgnore").addEventListener("click", () => {
+  const items = S.data.issues.filter((i) => S.sel.has(i.id));
+  decide(items, items.every((i) => i.ignored) ? "" : "ignored");
+});
+
+load(false).catch((e) => {
+  $("#groups").innerHTML = `<div class="empty"><b>Couldn't load the results</b>${h(e.message)}</div>`;
+});
+</script>
+</body>
+</html>

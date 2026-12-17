@@ -48,13 +48,13 @@ fi
 CONF=$APPDATA/container.conf
 
 KEYS=(MEDIA MEDIA_RO PLEX_URL PATH_MAP LIBRARIES SONARR_URL SONARR_PATH_MAP RADARR_URL
-      RADARR_PATH_MAP AUDIT_TIME AUDIT_DAYS PROBE MIN_HEIGHT AUTO_FIX TRASH_DAYS TZ PUID PGID)
+      RADARR_PATH_MAP AUDIT_TIME AUDIT_DAYS PROBE MIN_HEIGHT AUTO_FIX TRASH_DAYS REVIEW_PORT TZ PUID PGID)
 # Saved answers: KEY=value lines, read without running them.
 declare -A S=(
     [MEDIA]="" [MEDIA_RO]="false" [PLEX_URL]="" [PATH_MAP]="" [LIBRARIES]=""
     [SONARR_URL]="" [SONARR_PATH_MAP]="" [RADARR_URL]="" [RADARR_PATH_MAP]=""
     [AUDIT_TIME]="03:30" [AUDIT_DAYS]="" [PROBE]="true" [MIN_HEIGHT]="0" [AUTO_FIX]=""
-    [TRASH_DAYS]="30" [TZ]="" [PUID]="" [PGID]=""
+    [TRASH_DAYS]="30" [REVIEW_PORT]="8787" [TZ]="" [PUID]="" [PGID]=""
 )
 if [ -f "$CONF" ]; then
     while IFS= read -r line; do
@@ -165,6 +165,10 @@ echo "Fixes to apply automatically after each audit: junk, subtitles, rename, em
 echo "Leave empty to only report (run fixes by hand); junk,empty-dirs,plex is a safe start."
 ask AUTO_FIX "Automatic fixes, comma separated (- for none)"
 ask TRASH_DAYS "Keep removed files in .cleanup-trash for how many days"
+ask REVIEW_PORT "Port for the reviewer web page on this server (off = no page)"
+if [ "${S[REVIEW_PORT]}" != off ]; then
+    ask_secret "$APPDATA/config/secrets/review_password" "Password for the reviewer page (Enter alone = none, LAN only)"
+fi
 ask TZ   "Time zone"
 ask PUID "User id that owns the files"
 ask PGID "Group id that owns the files"
@@ -174,6 +178,7 @@ check_dir "${S[MEDIA]}" "Media folder"
 case "${S[AUDIT_TIME]}" in [0-2][0-9]:[0-5][0-9]|off) ;; *) die "the audit time must look like 03:30, or be off" ;; esac
 case "${S[MIN_HEIGHT]}" in ''|*[!0-9]*) die "the minimum height must be a whole number" ;; esac
 case "${S[TRASH_DAYS]}" in ''|*[!0-9]*) die "the trash days must be a whole number" ;; esac
+case "${S[REVIEW_PORT]}" in off) ;; ''|*[!0-9]*) die "the reviewer port must be a number, or off" ;; esac
 for c in ${S[AUTO_FIX]//,/ }; do
     case "$c" in junk|subtitles|rename|empty-dirs|plex) ;; *) die "unknown fix category: $c" ;; esac
 done
@@ -201,11 +206,14 @@ fi
 
 media_mount="${S[MEDIA]}:/media"
 [ "${S[MEDIA_RO]}" = true ] && media_mount+=":ro"
+if [ "${S[REVIEW_PORT]}" = off ]; then review_args=(-e REVIEW_UI=false)
+else review_args=(-p "${S[REVIEW_PORT]}:8787"); fi
 run_args=(
     -d --name "$NAME" --restart unless-stopped
     -v "$media_mount"
     -v "$APPDATA/config:/config"
     -e "CONTAINER_NAME=$NAME"
+    "${review_args[@]}"
 )
 for key in PLEX_URL PATH_MAP LIBRARIES SONARR_URL SONARR_PATH_MAP RADARR_URL RADARR_PATH_MAP \
            AUDIT_TIME AUDIT_DAYS PROBE MIN_HEIGHT AUTO_FIX TRASH_DAYS TZ PUID PGID; do
@@ -223,6 +231,13 @@ if [ "$("$DOCKER" container inspect -f '{{.State.Running}}' "$NAME")" != true ];
     die "the container stopped straight away (log above)"
 fi
 
+REVIEW_LINE="On the command line:"
+if [ "${S[REVIEW_PORT]}" != off ]; then
+    host_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    REVIEW_LINE="Review and fix in the browser: http://${host_ip:-SERVER}:${S[REVIEW_PORT]}/
+   or on the command line:"
+fi
+
 cat <<EOF
 
 The $NAME container is running. Next steps:
@@ -233,7 +248,8 @@ The $NAME container is running. Next steps:
 2. Watch the first audit:   docker logs -f $NAME
    Latest results:          docker exec $NAME media-cleanup report
    (also saved in $APPDATA/config/reports/latest.txt and .csv)
-3. See what fix would change:   docker exec $NAME media-cleanup fix
+3. ${REVIEW_LINE}
+   See what fix would change:   docker exec $NAME media-cleanup fix
    Make the changes:            docker exec $NAME media-cleanup fix --apply
    Put them back:               docker exec $NAME media-cleanup undo
 

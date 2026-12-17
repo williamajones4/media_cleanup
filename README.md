@@ -56,6 +56,7 @@ flowchart LR
 |---|---|
 | `plex_audit.py` | Walks each library, runs the checks below, compares with Plex, Sonarr and Radarr, and stores the results. `report` shows them, with what's new and what's resolved since the last audit. `libraries` shows what will be audited. |
 | `plex_fix.py` | Applies the fixes from the latest audit (a dry run unless `--apply`), keeps a record for `undo`, `purge`s old trash, and runs Plex actions: `scan`, `empty-trash`, `refresh`, `search`, `edit`. |
+| `review_server.py` + `review/index.html` | The reviewer web page: browse results, choose fixes, preview and apply them, ignore issues, undo. Standard library only, no build step. |
 | `common.py` | Settings, the results database, path maps and the Plex connection. |
 | `arr.py` | A small Sonarr/Radarr API client. |
 | `docker/media-cleanup` | The command inside the container: runs the schedule and the commands below. |
@@ -70,10 +71,8 @@ flowchart LR
 In the Unraid terminal (the `>_` icon in the web UI):
 
 ```bash
-git clone -b claude/wonderful-bohr-zwbkmz https://github.com/williamajones4/media_cleanup.git /mnt/user/appdata/media_cleanup
+git clone https://github.com/williamajones4/media_cleanup.git /mnt/user/appdata/media_cleanup
 ```
-
-Once this branch is merged, use `main` instead.
 
 ### 2. Create the container
 
@@ -143,7 +142,7 @@ all of them if you don't connect Plex: `movie:/media/Movies,tv:/media/TV=TV Show
 | `docker exec media-cleanup media-cleanup edit 12345 --title "Alien" --year 1979` | Fix one item's metadata in Plex (the fields are locked so a refresh keeps them) |
 | `docker exec media-cleanup media-cleanup refresh 12345` | Re-match and refresh one Plex item |
 | `docker exec media-cleanup media-cleanup scan` / `empty-trash` | Plex maintenance for all libraries or `--library NAME` |
-| `docker exec -it media-cleanup media-cleanup secret plex` | Save or replace the Plex token (`sonarr`, `radarr` for API keys) |
+| `docker exec -it media-cleanup media-cleanup secret plex` | Save or replace the Plex token (`sonarr`, `radarr` for API keys, `review` for the page's password) |
 
 After every scheduled audit the report is saved as `/config/reports/latest.txt`, `latest.csv` and
 `latest.json`, with a dated copy of each day's text report (the last 60 are kept).
@@ -153,6 +152,46 @@ After every scheduled audit the report is saved as `/config/reports/latest.txt`,
 their own, and leave renames for you to review.
 
 **Updating:** `cd /mnt/user/appdata/media_cleanup && git pull`, then `bash docker/setup-container.sh -y`.
+
+### The reviewer web page
+
+The container also serves a page for deciding what to fix, at `http://SERVER:8787/` (the setup
+script asks for the port). It works on the same results as the commands above, so anything done
+in one shows up in the other.
+
+![Issues from the latest audit, grouped by type, with the fix for each](review/screenshots/issues.png)
+
+- **Browse** the latest audit, or an older one, grouped by issue type. Filter by library, severity,
+  issue type, *only new since the last audit*, *only ones with a fix*, or search (press `/`).
+- **Choose fixes:** tick single issues or *Select all* in a group, then **Preview fixes**. The preview
+  is the same dry run as `media-cleanup fix`, limited to what you ticked. **Apply** makes those changes
+  and nothing else.
+
+![Previewing the selected fixes before applying them](review/screenshots/preview.png)
+
+- **Ignore** issues you've decided to live with (a show folder without a year, two versions of a movie
+  on purpose), with an optional note. They stay ignored in later audits, `report` hides them
+  (`--include-ignored` shows them), and `fix` skips them. **Include ignored** in the sidebar shows them
+  again so you can unignore them.
+- **History** lists past audits and fix runs, with an **Undo** button for each fix run.
+- **Run audit now** starts an audit in the background and reloads when it finishes.
+- Light and dark themes follow your system setting.
+
+![Only Plex problems, in dark mode](review/screenshots/plex-dark.png)
+
+**Safety.** Fixes can only be applied from the latest audit, and only when it's less than 48 hours old.
+The page and the scheduled jobs share one lock, so nothing overlaps. The page has no user accounts:
+anyone who can open it can apply fixes. Keep it on your LAN, and set a password (any user name works):
+
+```bash
+docker exec -it media-cleanup media-cleanup secret review
+```
+
+```bash
+docker restart media-cleanup
+```
+
+Set `REVIEW_UI=false` (or answer `off` for the port in the setup script) to turn the page off.
 
 ### What a report looks like
 
@@ -285,6 +324,8 @@ The setup script sets these. They're listed for anyone using `docker run` or Com
 | `AUTO_FIX` | (none) | Fix categories to apply after each audit, e.g. `junk,empty-dirs,plex` |
 | `TRASH_DAYS` | `30` | Delete `.cleanup-trash` folders after this many days |
 | `PUID` / `PGID` / `UMASK` | `99` / `100` / `002` | Owner and permissions of files written |
+| `REVIEW_UI` | `true` | Serve the reviewer page |
+| `REVIEW_PORT` | `8787` | Its port inside the container (the setup script maps the host port you choose to it) |
 | `TZ` | `UTC` | Time zone, for the schedule |
 
 Compose equivalent:
@@ -298,6 +339,8 @@ services:
     volumes:
       - /mnt/user/media:/media
       - /mnt/user/appdata/media-cleanup/config:/config
+    ports:
+      - "8787:8787"
     environment:
       PLEX_URL: http://192.168.1.10:32400
       PATH_MAP: /data=/media
@@ -318,6 +361,7 @@ services:
 | `issue` | Every issue found, with its fix (if any) as JSON. New/resolved are worked out by comparing two audits. |
 | `probe` | Cached ffprobe results, keyed by path, size and modification time |
 | `fix_run` / `fix_action` | Every fix applied: what moved where, for `undo` |
+| `decision` | Issues marked *ignore* in the reviewer (by issue type and path), with your note |
 
 ## Without Docker
 
@@ -329,6 +373,12 @@ export PLEX_URL=http://localhost:32400 PLEX_TOKEN_FILE=~/.plex_token CLEANUP_DB=
 python3 plex_audit.py audit --libraries movie:/srv/media/Movies,tv:/srv/media/TV --probe
 python3 plex_audit.py report --new
 python3 plex_fix.py fix --category junk,empty-dirs --apply
+```
+
+The reviewer page runs the same way:
+
+```bash
+python3 review_server.py --port 8787
 ```
 
 Scheduling is then up to you, for example with cron.

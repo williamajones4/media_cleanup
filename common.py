@@ -221,6 +221,8 @@ CREATE TABLE IF NOT EXISTS fix_run (
 CREATE TABLE IF NOT EXISTS fix_action (
     id INTEGER PRIMARY KEY, fix_run INTEGER, ts REAL, op TEXT, src TEXT,
     dst TEXT, info TEXT, undone INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS decision (
+    key TEXT PRIMARY KEY, status TEXT, note TEXT, ts REAL);
 """
 
 
@@ -245,6 +247,20 @@ def load_issues(db: sqlite3.Connection, run_id: int) -> list[Issue]:
     return [Issue(r["library"], r["code"], r["path"], r["detail"] or "",
                   json.loads(r["fix"]) if r["fix"] else None)
             for r in db.execute("SELECT * FROM issue WHERE run_id=? ORDER BY rowid", (run_id,))]
+
+
+def ignored_keys(db: sqlite3.Connection) -> set[str]:
+    """Issues marked "ignore" in the reviewer (code|path). They stay ignored in later audits."""
+    return {r["key"] for r in db.execute("SELECT key FROM decision WHERE status='ignored'")}
+
+
+def set_decision(db: sqlite3.Connection, keys: list[str], status: str, note: str = "") -> None:
+    if status:
+        db.executemany("INSERT OR REPLACE INTO decision VALUES (?,?,?,?)",
+                       [(k, status, note, time.time()) for k in keys])
+    else:
+        db.executemany("DELETE FROM decision WHERE key=?", [(k,) for k in keys])
+    db.commit()
 
 
 def load_libraries(db: sqlite3.Connection, run_id: int) -> list[Library]:

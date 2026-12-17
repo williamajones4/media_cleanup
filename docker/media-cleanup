@@ -9,10 +9,12 @@
 #   docker exec media-cleanup media-cleanup fix --apply         change it
 #   docker exec media-cleanup media-cleanup undo                put it back
 #   docker exec media-cleanup media-cleanup guide               tokens, keys, path maps
+#   http://SERVER:8787/                                         the reviewer web page
 #
 # Without a command the container runs "daemon": it audits at AUDIT_TIME
 # (and at start), saves a report in /config/reports, applies AUTO_FIX if set,
-# and empties old trash. Everything runs as PUID:PGID, not root.
+# and empties old trash, and serves the reviewer page (REVIEW_UI=true).
+# Everything runs as PUID:PGID, not root.
 
 set -euo pipefail
 
@@ -27,6 +29,7 @@ export CLEANUP_DB=${CLEANUP_DB:-$CONFIG_DIR/media_cleanup.sqlite}
 export PLEX_TOKEN_FILE=${PLEX_TOKEN_FILE:-$SECRETS_DIR/plex_token}
 export SONARR_API_KEY_FILE=${SONARR_API_KEY_FILE:-$SECRETS_DIR/sonarr_api_key}
 export RADARR_API_KEY_FILE=${RADARR_API_KEY_FILE:-$SECRETS_DIR/radarr_api_key}
+export REVIEW_PASSWORD_FILE=${REVIEW_PASSWORD_FILE:-$SECRETS_DIR/review_password}
 export HOME=$CONFIG_DIR PYTHONUNBUFFERED=1 CLEANUP_CLI=${CLEANUP_CLI:-media-cleanup}
 umask "${UMASK:-002}"
 
@@ -126,9 +129,20 @@ seconds_until_next() {
     echo 86400
 }
 
+start_reviewer() {
+    as_user "$PY" "$APP_DIR/review_server.py" --port "${REVIEW_PORT:-8787}" &
+    REVIEWER_PID=$!
+}
+
 cmd_daemon() {
     prepare
-    trap 'log "stopping"; exit 0' TERM INT
+    REVIEWER_PID=""
+    trap 'log "stopping"; [ -z "$REVIEWER_PID" ] || kill "$REVIEWER_PID" 2>/dev/null; exit 0' TERM INT
+    if [ "$(bool "${REVIEW_UI:-true}")" = true ]; then
+        start_reviewer
+        [ -s "$REVIEW_PASSWORD_FILE" ] || [ -n "${REVIEW_PASSWORD:-}" ] \
+            || log "the reviewer page has no password. Set one with:  $EXEC secret review"
+    fi
     local schedule=${AUDIT_TIME:-03:30}
     log "media-cleanup started: media $MEDIA_DIR, Plex ${PLEX_URL:-not configured}"
     [ -n "${PLEX_URL:-}" ] && [ ! -s "$PLEX_TOKEN_FILE" ] && [ -z "${PLEX_TOKEN:-}" ] \
@@ -164,14 +178,15 @@ cmd_secret() {   # plex | sonarr | radarr
     local file
     case "${1:-}" in
         plex) file=$PLEX_TOKEN_FILE ;;
+        review) file=$REVIEW_PASSWORD_FILE ;;
         sonarr) file=$SONARR_API_KEY_FILE ;;
         radarr) file=$RADARR_API_KEY_FILE ;;
-        *) die "usage: media-cleanup secret plex|sonarr|radarr   (reads the value without showing it)" ;;
+        *) die "usage: media-cleanup secret plex|sonarr|radarr|review   (reads the value without showing it)" ;;
     esac
     prepare
     local value
     if [ -t 0 ]; then
-        read -r -s -p "Paste the $1 ${2:-token/API key} and press Enter (it won't be shown): " value
+        read -r -s -p "Paste the $1 token, API key or password and press Enter (it won't be shown): " value
         echo
     else
         read -r value
@@ -181,6 +196,7 @@ cmd_secret() {   # plex | sonarr | radarr
     [ "$(id -u)" -ne 0 ] || chown "$PUID:$PGID" "$file"
     log "saved to $file"
     [ "$1" != plex ] || as_user "$PY" "$APP_DIR/plex_audit.py" libraries || true
+    [ "$1" != review ] || log "restart the container to use it: docker restart $CONTAINER"
 }
 
 cmd_guide() {
@@ -224,7 +240,7 @@ Connecting media-cleanup to Plex, Sonarr and Radarr
 EOF
 }
 
-usage() { sed -n '2,16s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '2,18s/^# \{0,1\}//p' "$0"; }
 
 cmd=${1:-daemon}
 [ $# -gt 0 ] && shift
@@ -241,6 +257,7 @@ case "$cmd" in
     purge) as_user "$PY" "$APP_DIR/plex_fix.py" purge "$@" ;;
     scan|empty-trash|refresh|search|edit) as_user "$PY" "$APP_DIR/plex_fix.py" "$cmd" "$@" ;;
     secret) cmd_secret "$@" ;;
+    review) prepare; as_user "$PY" "$APP_DIR/review_server.py" "$@" ;;
     guide) cmd_guide ;;
     shell) exec bash "$@" ;;
     help|-h|--help) usage ;;
