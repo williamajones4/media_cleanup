@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Optional
 
 from common import (CATEGORIES, TRASH_DIRNAME, Issue, Library, add_common_args, connect_plex,
-                    fmt_time, hint, latest_run, load_issues, load_libraries, open_db)
+                    fmt_time, hint, ignored_keys, latest_run, load_issues, load_libraries, open_db)
 from plex_audit import junk_reason, kind_of
 
 STAMP_FMT = "%Y%m%d-%H%M%S"
@@ -499,7 +499,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         bad = [c for c in cats if c not in CATEGORIES]
         if bad:
             ap.error(f"unknown category {bad[0]!r}; use {', '.join(CATEGORIES)}")
-        issues = [i for i in load_issues(db, run["id"]) if i.fix
+        ignored = ignored_keys(db)
+        issues = [i for i in load_issues(db, run["id"]) if i.fix and i.key not in ignored
                   and (not args.library or i.library in args.library)
                   and (not args.code or i.code in args.code)]
         plex = None

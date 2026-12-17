@@ -21,7 +21,8 @@ RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt
 
 WORKDIR /app
-COPY common.py arr.py plex_audit.py plex_fix.py /app/
+COPY common.py arr.py plex_audit.py plex_fix.py review_server.py /app/
+COPY review/index.html /app/review/index.html
 COPY docker/media-cleanup /usr/local/bin/media-cleanup
 RUN chmod 755 /usr/local/bin/media-cleanup
 
@@ -38,6 +39,7 @@ RUN chmod 755 /usr/local/bin/media-cleanup
 #   TRASH_DAYS             delete .cleanup-trash folders after this many days
 #   PUID / PGID / UMASK    owner and permissions of files written (Unraid: 99/100)
 #   TZ                     time zone, for the audit schedule
+#   REVIEW_UI / REVIEW_PORT  the reviewer web page (password: media-cleanup secret review)
 ENV PLEX_URL= \
     PATH_MAP= \
     LIBRARIES= \
@@ -52,6 +54,9 @@ ENV PLEX_URL= \
     PGID=100 \
     UMASK=002 \
     TZ=UTC \
+    REVIEW_UI=true \
+    REVIEW_PORT=8787 \
+    REVIEW_PASSWORD_FILE=/config/secrets/review_password \
     CLEANUP_DB=/config/media_cleanup.sqlite \
     PLEX_TOKEN_FILE=/config/secrets/plex_token \
     SONARR_API_KEY_FILE=/config/secrets/sonarr_api_key \
@@ -59,5 +64,6 @@ ENV PLEX_URL= \
     PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1
 
+EXPOSE 8787
 ENTRYPOINT ["media-cleanup"]
 CMD ["daemon"]

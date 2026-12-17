@@ -48,7 +48,7 @@ from typing import Callable, Optional
 
 from common import (AUDIO_EXTS, CATEGORIES, ISSUE_TYPES, PHOTO_EXTS, SEVERITY_ORDER, SUB_EXTS,
                     VIDEO_EXTS, Issue, Library, PathMap, add_common_args,
-                    connect_plex, fmt_time, hint, human_size, latest_run, load_issues,
+                    connect_plex, fmt_time, hint, human_size, ignored_keys, latest_run, load_issues,
                     load_libraries, open_db, parse_libraries)
 
 JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini", "ehthumbs.db", "ehthumbs_vista.db",
@@ -898,7 +898,7 @@ def report(db, run_id: Optional[int] = None, *, library: Optional[str] = None,
            codes: Optional[list[str]] = None, severity: Optional[str] = None,
            new_only: bool = False, show_all: bool = False, limit: int = 15,
            csv_path: Optional[Path] = None, json_path: Optional[Path] = None,
-           out=sys.stdout) -> int:
+           include_ignored: bool = False, out=sys.stdout) -> int:
     run = (db.execute("SELECT * FROM audit_run WHERE id=?", (run_id,)).fetchone()
            if run_id else latest_run(db))
     if run is None:
@@ -912,8 +912,10 @@ def report(db, run_id: Optional[int] = None, *, library: Optional[str] = None,
     cur_keys = {i.key for i in issues}
 
     sev_max = SEVERITY_ORDER.get(severity, 9) if severity else 9
+    ignored = set() if include_ignored else ignored_keys(db)
     shown = [i for i in issues
-             if (not library or i.library == library)
+             if i.key not in ignored
+             and (not library or i.library == library)
              and (not codes or i.code in codes)
              and SEVERITY_ORDER[i.severity] <= sev_max
              and (not new_only or not prev or i.key not in prev_keys)]
@@ -928,6 +930,9 @@ def report(db, run_id: Optional[int] = None, *, library: Optional[str] = None,
         print(f"Since audit #{prev['id']} ({fmt_time(prev['started'])}): {new} new, {gone} resolved", file=out)
     for note in (run["notes"] or "").splitlines():
         print(f"Note:  {note}", file=out)
+    hidden = sum(1 for i in issues if i.key in ignored)
+    if hidden:
+        print(f"Ignored: {hidden} issue(s) marked ignore in the reviewer are hidden (--include-ignored shows them)", file=out)
     print(file=out)
 
     if not shown:
@@ -1043,6 +1048,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                      help="this severity and worse")
     rep.add_argument("--new", action="store_true", help="only issues new since the previous audit")
     rep.add_argument("--all", action="store_true", help="list every issue, not the first 15 of each")
+    rep.add_argument("--include-ignored", action="store_true",
+                     help="also show issues marked ignore in the reviewer")
     rep.add_argument("--csv", type=Path)
     rep.add_argument("--json", type=Path)
 
@@ -1059,7 +1066,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.cmd == "history":
             return history(db)
         return report(db, args.run, library=args.library, codes=args.code, severity=args.severity,
-                      new_only=args.new, show_all=args.all, csv_path=args.csv, json_path=args.json)
+                      new_only=args.new, show_all=args.all, csv_path=args.csv, json_path=args.json,
+                      include_ignored=args.include_ignored)
 
     plex, plex_problem = None, ""
     try:
