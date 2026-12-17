@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# The media-cleanup command inside the Docker image. From the host, run e.g.:
+#
+#   docker exec -it media-cleanup media-cleanup secret plex     save the Plex token
+#   docker exec media-cleanup media-cleanup libraries           what will be audited
+#   docker exec media-cleanup media-cleanup audit               audit now (normally daily)
+#   docker exec media-cleanup media-cleanup report --new        latest results
+#   docker exec media-cleanup media-cleanup fix                 what fix would change
+#   docker exec media-cleanup media-cleanup fix --apply         change it
+#   docker exec media-cleanup media-cleanup undo                put it back
+#   docker exec media-cleanup media-cleanup guide               tokens, keys, path maps
+#
+# Without a command the container runs "daemon": it audits at AUDIT_TIME
+# (and at start), saves a report in /config/reports, applies AUTO_FIX if set,
+# and empties old trash. Everything runs as PUID:PGID, not root.
+
+set -euo pipefail
+
+APP_DIR=${APP_DIR:-/app}
+CONFIG_DIR=${CONFIG_DIR:-/config}
+MEDIA_DIR=${MEDIA_DIR:-/media}
+REQUIRE_MOUNTS=${REQUIRE_MOUNTS:-1}   # tests turn this off
+PUID=${PUID:-99} PGID=${PGID:-100}
+SECRETS_DIR=$CONFIG_DIR/secrets
+REPORTS_DIR=$CONFIG_DIR/reports
+export CLEANUP_DB=${CLEANUP_DB:-$CONFIG_DIR/media_cleanup.sqlite}
+export PLEX_TOKEN_FILE=${PLEX_TOKEN_FILE:-$SECRETS_DIR/plex_token}
+export SONARR_API_KEY_FILE=${SONARR_API_KEY_FILE:-$SECRETS_DIR/sonarr_api_key}
+export RADARR_API_KEY_FILE=${RADARR_API_KEY_FILE:-$SECRETS_DIR/radarr_api_key}
+export HOME=$CONFIG_DIR PYTHONUNBUFFERED=1 CLEANUP_CLI=${CLEANUP_CLI:-media-cleanup}
+umask "${UMASK:-002}"
+
+CONTAINER=${CONTAINER_NAME:-media-cleanup}
+EXEC="docker exec -it $CONTAINER media-cleanup"
+PY=${PYTHON:-python3}
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+die() { log "error: $*" >&2; exit 1; }
+
+# Run a command as PUID:PGID when we are root.
+as_user() {
+    if [ "$(id -u)" -eq 0 ] && [ "$PUID" != 0 ]; then
+        setpriv --reuid="$PUID" --regid="$PGID" --clear-groups -- "$@"
+    else
+        "$@"
+    fi
+}
+
+bool() {
+    case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|y|on) echo true ;;
+        0|false|no|n|off|"") echo false ;;
+        *) die "expected true or false, got '$1'" ;;
+    esac
+}
+
+check_mounted() {   # dir, description
+    if [ "$REQUIRE_MOUNTS" = 1 ] && ! mountpoint -q "$1"; then
+        die "$1 ($2) isn't mapped to a folder on the host. Map it with
+-v /path/on/host:$1 (docker/setup-container.sh does this for you)."
+    fi
+}
+
+prepare() {
+    check_mounted "$CONFIG_DIR" "settings and results"
+    check_mounted "$MEDIA_DIR" "your media"
+    mkdir -p "$SECRETS_DIR" "$REPORTS_DIR"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "$PUID:$PGID" "$CONFIG_DIR" "$SECRETS_DIR" "$REPORTS_DIR"
+        chmod 700 "$SECRETS_DIR"
+        [ ! -e "$CLEANUP_DB" ] || chown "$PUID:$PGID" "$CLEANUP_DB"
+        find "$SECRETS_DIR" -type f -exec chown "$PUID:$PGID" {} + -exec chmod 600 {} +
+    fi
+    as_user test -w "$CONFIG_DIR" || die "user $PUID:$PGID can't write to $CONFIG_DIR. Fix the
+folder's owner on the host (e.g. chown -R $PUID:$PGID /path/on/host) or change PUID/PGID."
+}
+
+check_media_writable() {
+    as_user test -w "$MEDIA_DIR" || die "user $PUID:$PGID can't write to $MEDIA_DIR, so fixes
+can't be applied. Is it mounted read-only (:ro), or owned by another user?"
+}
+
+locked() {   # run a command so that audits and fixes never overlap
+    as_user flock "$CONFIG_DIR/.lock" "$@"
+}
+
+run_audit() {
+    locked "$PY" "$APP_DIR/plex_audit.py" audit "$@"
+}
+
+save_report() {
+    local day
+    day=$(date +%Y-%m-%d)
+    as_user "$PY" "$APP_DIR/plex_audit.py" report --all --csv "$REPORTS_DIR/latest.csv" \
+        --json "$REPORTS_DIR/latest.json" >"$REPORTS_DIR/latest.txt" 2>&1 || true
+    as_user cp "$REPORTS_DIR/latest.txt" "$REPORTS_DIR/report-$day.txt"
+    # Keep the last 60 daily reports.
+    ls -1t "$REPORTS_DIR"/report-*.txt 2>/dev/null | tail -n +61 | xargs -r rm -f
+    log "report saved in $REPORTS_DIR/latest.txt (and .csv, .json)"
+}
+
+scheduled_run() {
+    log "audit starting"
+    run_audit -q || log "audit finished with problems (exit $?)"
+    save_report
+    if [ -n "${AUTO_FIX:-}" ]; then
+        log "applying AUTO_FIX=$AUTO_FIX"
+        locked "$PY" "$APP_DIR/plex_fix.py" fix --apply --category "$AUTO_FIX" \
+            || log "fix finished with problems (exit $?)"
+    fi
+    as_user "$PY" "$APP_DIR/plex_fix.py" purge --days "${TRASH_DAYS:-30}" || true
+}
+
+# Seconds until the next AUDIT_TIME on one of AUDIT_DAYS.
+seconds_until_next() {
+    local now next day i
+    now=$(date +%s)
+    for i in $(seq 0 7); do
+        next=$(date -d "$(date -d "+$i day" +%Y-%m-%d) $AUDIT_TIME" +%s)
+        day=$(date -d "@$next" +%a | tr '[:upper:]' '[:lower:]')
+        if [ "$next" -gt "$now" ] && { [ -z "${AUDIT_DAYS:-}" ] || echo ",${AUDIT_DAYS// /}," | tr '[:upper:]' '[:lower:]' | grep -q ",$day,"; }; then
+            echo $((next - now))
+            return
+        fi
+    done
+    echo 86400
+}
+
+cmd_daemon() {
+    prepare
+    trap 'log "stopping"; exit 0' TERM INT
+    local schedule=${AUDIT_TIME:-03:30}
+    log "media-cleanup started: media $MEDIA_DIR, Plex ${PLEX_URL:-not configured}"
+    [ -n "${PLEX_URL:-}" ] && [ ! -s "$PLEX_TOKEN_FILE" ] && [ -z "${PLEX_TOKEN:-}" ] \
+        && log "no Plex token yet. Save it with:  $EXEC secret plex"
+    as_user "$PY" "$APP_DIR/plex_audit.py" libraries || true
+    if [ "$(bool "${AUDIT_ON_START:-true}")" = true ]; then
+        scheduled_run
+    fi
+    if [ "$(echo "$schedule" | tr '[:upper:]' '[:lower:]')" = off ]; then
+        log "AUDIT_TIME=off: no scheduled audits. Run: docker exec $CONTAINER media-cleanup audit"
+        while true; do sleep 3600 & wait $!; done
+    fi
+    case "$schedule" in
+        [0-2][0-9]:[0-5][0-9]) ;;
+        *) die "AUDIT_TIME must be HH:MM (24-hour) or off, got '$schedule'" ;;
+    esac
+    while true; do
+        local wait_s
+        wait_s=$(seconds_until_next)
+        log "next audit $(date -d "+$wait_s sec" '+%a %Y-%m-%d %H:%M')"
+        sleep "$wait_s" & wait $!
+        scheduled_run
+    done
+}
+
+cmd_fix() {
+    prepare
+    for a in "$@"; do [ "$a" = --apply ] && check_media_writable; done
+    locked "$PY" "$APP_DIR/plex_fix.py" fix "$@"
+}
+
+cmd_secret() {   # plex | sonarr | radarr
+    local file
+    case "${1:-}" in
+        plex) file=$PLEX_TOKEN_FILE ;;
+        sonarr) file=$SONARR_API_KEY_FILE ;;
+        radarr) file=$RADARR_API_KEY_FILE ;;
+        *) die "usage: media-cleanup secret plex|sonarr|radarr   (reads the value without showing it)" ;;
+    esac
+    prepare
+    local value
+    if [ -t 0 ]; then
+        read -r -s -p "Paste the $1 ${2:-token/API key} and press Enter (it won't be shown): " value
+        echo
+    else
+        read -r value
+    fi
+    [ -n "$value" ] || die "nothing entered, nothing saved"
+    (umask 077; printf '%s\n' "$value" >"$file")
+    [ "$(id -u)" -ne 0 ] || chown "$PUID:$PGID" "$file"
+    log "saved to $file"
+    [ "$1" != plex ] || as_user "$PY" "$APP_DIR/plex_audit.py" libraries || true
+}
+
+cmd_guide() {
+    cat <<EOF
+
+Connecting media-cleanup to Plex, Sonarr and Radarr
+
+1. Plex token
+   In Plex Web, open any movie, click ... > Get Info > View XML. The address
+   of the page that opens ends in  X-Plex-Token=XXXXXXXX . Copy the part after
+   the = sign, then run:
+
+       $EXEC secret plex
+
+   (Plex's support article "Finding an authentication token / X-Plex-Token"
+   explains the same thing with pictures.)
+
+2. Path map
+   Plex reports file paths as the Plex container sees them. Compare the paths
+   your Plex container uses with this container's /media:
+
+       $EXEC libraries
+
+   Every Plex library should say "ok". If one says "NOT FOUND here", set
+   PATH_MAP to Plex's path = our path. Examples:
+       Plex sees /data/movies, we see /media/movies     PATH_MAP=/data=/media
+       Plex sees /movies and /tv                        PATH_MAP=/movies=/media/Movies,/tv=/media/TV
+   Then run docker/setup-container.sh again (it asks for PATH_MAP).
+
+3. Sonarr / Radarr (optional)
+   With them, renames in the folders they manage are done by Sonarr/Radarr
+   (using their naming settings) and missing episodes come from Sonarr.
+   The API key is under Settings > General > Security in each app:
+
+       $EXEC secret sonarr
+       $EXEC secret radarr
+
+   and set SONARR_URL / RADARR_URL (and SONARR_PATH_MAP / RADARR_PATH_MAP
+   if their paths differ from ours) with docker/setup-container.sh.
+
+EOF
+}
+
+usage() { sed -n '2,16s/^# \{0,1\}//p' "$0"; }
+
+cmd=${1:-daemon}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    daemon) cmd_daemon ;;
+    audit) prepare; run_audit "$@" ;;
+    report) as_user "$PY" "$APP_DIR/plex_audit.py" report "$@" ;;
+    libraries) as_user "$PY" "$APP_DIR/plex_audit.py" libraries "$@" ;;
+    history)
+        as_user "$PY" "$APP_DIR/plex_audit.py" history "$@"; echo
+        as_user "$PY" "$APP_DIR/plex_fix.py" history "$@" ;;
+    fix) cmd_fix "$@" ;;
+    undo) prepare; check_media_writable; locked "$PY" "$APP_DIR/plex_fix.py" undo "$@" ;;
+    purge) as_user "$PY" "$APP_DIR/plex_fix.py" purge "$@" ;;
+    scan|empty-trash|refresh|search|edit) as_user "$PY" "$APP_DIR/plex_fix.py" "$cmd" "$@" ;;
+    secret) cmd_secret "$@" ;;
+    guide) cmd_guide ;;
+    shell) exec bash "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac
